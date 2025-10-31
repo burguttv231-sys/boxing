@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Boxing Target Demo — Gesture</title>
+<style>
+  :root{--bg:#071227}
+  html,body{height:100%;margin:0;background:var(--bg);font-family:Inter,Arial;color:#eef;overflow:hidden}
+  video{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover;transform:scaleX(-1);z-index:0}
+  #ui{position:fixed;left:12px;top:12px;z-index:60;background:rgba(0,0,0,0.45);padding:10px;border-radius:10px;backdrop-filter:blur(6px)}
+  #arena{position:fixed;inset:0;z-index:10;pointer-events:none}
+  .dot{position:absolute;width:28px;height:28px;border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 8px 18px rgba(0,0,0,0.4);pointer-events:none}
+  .hand-dot{background:limegreen;border:2px solid rgba(0,0,0,0.2)}
+  .head-dot{background:#38bdf8;border:2px solid rgba(0,0,0,0.2)}
+  .target{
+    position:absolute;transform:translate(-50%,-50%);z-index:30;pointer-events:none;
+    display:grid;place-items:center;border-radius:50%;width:80px;height:80px;font-weight:800;
+    color:#001;box-shadow:0 10px 30px rgba(0,0,0,0.6)
+  }
+  .target.high{background:#ffd700}
+  .target.low{background:#fb7185}
+  .target.side{background:#60a5fa}
+  #message{position:fixed;left:50%;top:12%;transform:translateX(-50%);z-index:70;padding:10px 14px;border-radius:10px;background:rgba(0,0,0,0.6);display:none}
+  #controls{display:flex;gap:8px;align-items:center}
+  button{padding:8px 10px;border-radius:8px;border:0;background:#111;color:#eef;cursor:pointer}
+  #scoreboard{margin-left:8px;font-weight:700}
+  .small{font-size:13px;color:#bcd}
+</style>
+</head>
+<body>
+  <video id="cam" autoplay muted playsinline></video>
+
+  <div id="ui">
+    <div style="display:flex;align-items:center;gap:10px">
+      <div id="controls"><button id="startBtn">Start</button><button id="stopBtn" disabled>Stop</button></div>
+      <div id="scoreboard">Score: <span id="score">0</span> | Miss: <span id="miss">0</span></div>
+    </div>
+    <div style="margin-top:6px" class="small">Qol: bosh (koʻk nuqta), qoʻl (yashil nuqta). Target kelsa zarba bering (oldinga tez harakat) va maqsadga tegizish kerak.</div>
+  </div>
+
+  <div id="message">Hit!</div>
+
+  <div id="arena"></div>
+
+  <!-- MediaPipe -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+/* Boxing Target Demo
+ - Shows green dot for each hand (wrist/fist area)
+ - Shows blue dot for head (nose)
+ - Spawns a target with a required punch type (high/low/side + left/right)
+ - Detects punch when hand moves quickly forward (z change) and is near the target
+ - If hit and type matches -> success
+*/
+
+const cam = document.getElementById('cam');
+const arena = document.getElementById('arena');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const scoreEl = document.getElementById('score');
+const missEl = document.getElementById('miss');
+const messageEl = document.getElementById('message');
+
+let cameraDevice = null, hands = null, faceMesh = null;
+let running = false;
+let score = 0, miss = 0;
+let targets = []; // {id, el, x,y,type,side}
+let nextTargetId = 1;
+let lastSpawn = 0;
+let spawnDelay = 2500; // ms
+let handState = {}; // per hand index: {lastZ, lastPunchTime}
+const PUNCH_COOLDOWN = 400;
+const PUNCH_DZ = -0.06; // threshold for z delta (negative toward camera)
+const HIT_DISTANCE = 90; // px
+
+// create dot elements per dynamic hands (we'll reuse by index)
+function getHandDot(index){
+  let el = document.querySelector(`#hand-dot-${index}`);
+  if(!el){
+    el = document.createElement('div');
+    el.id = 'hand-dot-' + index;
+    el.className = 'dot hand-dot';
+    el.style.width = '28px'; el.style.height='28px';
+    arena.appendChild(el);
+  }
+  return el;
+}
+function getHeadDot(){
+  let el = document.querySelector('#head-dot');
+  if(!el){
+    el = document.createElement('div');
+    el.id = 'head-dot';
+    el.className = 'dot head-dot';
+    el.style.width='30px'; el.style.height='30px';
+    arena.appendChild(el);
+  }
+  return el;
+}
+
+// spawn target: choose a type and random position near left/right/top/bottom
+function spawnTarget(){
+  const id = nextTargetId++;
+  // choose kind: high / low / side
+  const kinds = ['high','low','side'];
+  const kind = kinds[Math.floor(Math.random()*kinds.length)];
+  // choose side: left or right (near screen left/right) or random x
+  const side = Math.random() < 0.5 ? 'left' : 'right';
+  const vw = window.innerWidth, vh = window.innerHeight;
+  let x,y;
+  if(kind === 'high'){
+    x = side === 'left' ? vw*0.25 : vw*0.75;
+    y = vh * 0.23;
+  } else if(kind === 'low'){
+    x = side === 'left' ? vw*0.25 : vw*0.75;
+    y = vh * 0.78;
+  } else { // side (mid)
+    x = side === 'left' ? vw*0.12 : vw*0.88;
+    y = vh * (0.45 + (Math.random()-0.5)*0.2);
+  }
+  const el = document.createElement('div');
+  el.className = 'target ' + kind;
+  el.dataset.type = kind;
+  el.dataset.side = side;
+  el.textContent = kind.toUpperCase();
+  el.style.left = x + 'px';
+  el.style.top = y + 'px';
+  el.style.width = '80px';
+  el.style.height = '80px';
+  el.style.fontSize = '14px';
+  document.body.appendChild(el);
+  targets.push({id, el, x, y, type:kind, side, created:Date.now()});
+  // fade and remove after some seconds if not hit
+  setTimeout(()=>{ // slowly remove if still present
+    const t = targets.find(t=>t.id===id);
+    if(t){ t.el.style.transition='opacity 0.5s'; t.el.style.opacity='0.12'; setTimeout(()=>{ t.el.remove(); targets = targets.filter(tt=>tt.id!==id); miss++; missEl.textContent = miss; }, 700); }
+  }, 6000 + Math.random()*3000);
+}
+
+// map normalized coordinates to screen (mirrored: flip x)
+function normToScreen(nx, ny){
+  // nx,ny are 0..1 (left..right ; top..bottom)
+  const x = (1 - nx) * window.innerWidth;
+  const y = ny * window.innerHeight;
+  return {x,y};
+}
+
+function showTempMessage(text, t=700){
+  messageEl.textContent = text;
+  messageEl.style.display = 'block';
+  setTimeout(()=> { messageEl.style.display = 'none'; }, t);
+}
+
+// handle punch detection: handLandmarks is array; index 8 is index finger tip, 4 thumb tip; we use index tip for punch
+function processHand(index, handLandmarks){
+  // ensure handState
+  if(!handState[index]) handState[index] = {lastZ: handLandmarks[8].z, lastTime: performance.now(), lastPunchTime: 0};
+  const state = handState[index];
+  const now = performance.now();
+  // compute delta z
+  const curZ = handLandmarks[8].z;
+  const dz = curZ - state.lastZ;
+  // update lastZ smoothing
+  state.lastZ = curZ;
+  // map to screen coordinates
+  const nx = handLandmarks[0].x; // wrist x
+  const ny = handLandmarks[0].y; // wrist y
+  const screen = normToScreen(nx, ny);
+  const dot = getHandDot(index);
+  dot.style.left = screen.x + 'px';
+  dot.style.top = screen.y + 'px';
+  // check punch: significant negative dz (toward camera)
+  if(dz < PUNCH_DZ && (now - state.lastPunchTime) > PUNCH_COOLDOWN){
+    state.lastPunchTime = now;
+    // detect hits: check all active targets within HIT_DISTANCE to tip location (index tip)
+    const tipNx = handLandmarks[8].x, tipNy = handLandmarks[8].y;
+    const tipScreen = normToScreen(tipNx, tipNy);
+    let hitAny = false;
+    for(const t of [...targets]){
+      const dx = t.x - tipScreen.x;
+      const dy = t.y - tipScreen.y;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      if(dist < HIT_DISTANCE){
+        // check whether punch kind matches
+        // determine punch vertical: tipNy < 0.45 => high; >0.65 => low; else mid/side
+        let punchKind = 'side';
+        if(tipNy < 0.45) punchKind = 'high';
+        else if(tipNy > 0.65) punchKind = 'low';
+        // check side: check hand x relative to screen center to estimate left/right (nx < 0.45 => right? careful with mirror)
+        // Since we flipped x by (1-nx) earlier, use tipScreen.x relative to center.
+        const centerX = window.innerWidth/2;
+        const handSide = tipScreen.x < centerX ? 'left' : 'right';
+        // target requires t.type and t.side
+        if(punchKind === t.type && handSide === t.side){
+          // success
+          score += 1; scoreEl.textContent = score;
+          showTempMessage('Hit! +' + 1, 700);
+          // remove target visually
+          t.el.style.transition = 'transform 0.18s, opacity 0.18s';
+          t.el.style.transform = 'translate(-50%,-50%) scale(0.6)';
+          t.el.style.opacity = '0.15';
+          setTimeout(()=>{ t.el.remove(); targets = targets.filter(tt=>tt.id!==t.id); }, 180);
+          hitAny = true;
+        } else {
+          // partial hit maybe allow if close (dist small) -> count as hit but less points; for now treat as miss
+          // show feedback
+          showTempMessage('Wrong strike', 600);
+        }
+      }
+    }
+    // punch visual spark
+    const spark = document.createElement('div');
+    spark.className = 'dot';
+    spark.style.left = tipScreen.x + 'px';
+    spark.style.top = tipScreen.y + 'px';
+    spark.style.width = '16px';
+    spark.style.height = '16px';
+    spark.style.background = 'rgba(255,255,255,0.9)';
+    spark.style.border = '2px solid rgba(0,0,0,0.2)';
+    spark.style.zIndex = '70';
+    document.body.appendChild(spark);
+    setTimeout(()=> { spark.remove(); }, 220);
+  }
+}
+
+// face nose mapping
+function processFace(mesh){
+  if(!mesh || !mesh.length) return;
+  const nm = mesh[1] || mesh[4] || mesh[0];
+  if(!nm) return;
+  const pos = normToScreen(nm.x, nm.y);
+  const hd = getHeadDot();
+  hd.style.left = pos.x + 'px';
+  hd.style.top = pos.y + 'px';
+}
+
+// main hands onResults
+function onHandsResults(results){
+  // remove unused hand dots if fewer hands detected
+  if(!results.multiHandLandmarks || !results.multiHandLandmarks.length){
+    // hide hand dots
+    const existing = document.querySelectorAll('[id^="hand-dot-"]');
+    existing.forEach(e=> e.style.opacity='0');
+    return;
+  }
+  results.multiHandLandmarks.forEach((landmarks, idx)=>{
+    processHand(idx, landmarks);
+  });
+}
+
+// face results
+function onFaceResults(results){
+  if(!results.multiFaceLandmarks || !results.multiFaceLandmarks.length) return;
+  processFace(results.multiFaceLandmarks[0]);
+}
+
+// spawn loop
+function spawnLoop(now){
+  if(!running) return;
+  if(!lastSpawn) lastSpawn = now;
+  if(now - lastSpawn > spawnDelay){
+    spawnTarget();
+    lastSpawn = now;
+    // optionally reduce delay slowly
+    if(spawnDelay > 1100) spawnDelay *= 0.98;
+  }
+  requestAnimationFrame(spawnLoop);
+}
+
+// start/stop camera and models
+let camObj = null;
+async function startAll(){
+  if(running) return;
+  score = 0; miss = 0; scoreEl.textContent = score; missEl.textContent = miss;
+  // setup mediapipe
+  hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+  hands.setOptions({maxNumHands:2, modelComplexity:1, minDetectionConfidence:0.6, minTrackingConfidence:0.6});
+  hands.onResults(onHandsResults);
+
+  faceMesh = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+  faceMesh.setOptions({maxNumFaces:1, refineLandmarks:false, minDetectionConfidence:0.5, minTrackingConfidence:0.5});
+  faceMesh.onResults(onFaceResults);
+
+  camObj = new Camera(cam, {
+    onFrame: async () => {
+      await hands.send({image: cam});
+      await faceMesh.send({image: cam});
+    },
+    width:1280,
+    height:720
+  });
+  await camObj.start();
+
+  running = true;
+  startBtn.disabled = true;
+  stopBtn.disabled = false;
+  lastSpawn = 0; spawnDelay = 2500;
+  targets.forEach(t=> t.el.remove()); targets = [];
+  requestAnimationFrame(spawnLoop);
+}
+
+function stopAll(){
+  running = false;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  if(camObj && camObj.stop) try{ camObj.stop(); }catch(e){}
+  // cleanup UI
+  targets.forEach(t => t.el.remove());
+  targets = [];
+  // hide dots
+  const hd = document.getElementById('head-dot'); if(hd) hd.remove();
+  document.querySelectorAll('[id^="hand-dot-"]').forEach(e=>e.remove());
+}
+
+// UI
+startBtn.addEventListener('click', startAll);
+stopBtn.addEventListener('click', stopAll);
+
+// friendly hint to allow camera
+(async ()=>{
+  // try to get permission to show camera device quickly (some browsers will require start via user gesture)
+  try{
+    // no auto start — user must press Start for camera to run (permission)
+    // show initial message
+    showTempMessage('Start tugmasini bosing va kamera ruxsatini bering.', 2200);
+  }catch(e){
+    console.error(e);
+  }
+})();
+</script>
+</body>
+</html>
